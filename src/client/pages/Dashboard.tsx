@@ -27,7 +27,16 @@ export function Dashboard() {
   const basis = `כל הסכומים ${VAT_BASIS_LABELS[data.settings.displayBasis]}`;
   return (
     <>
-      <PageHeader title={data.settings.projectName} subtitle={view ? `${ZONE_LABELS[view.zone]} · ${basis}` : basis} />
+      <PageHeader
+        title={data.settings.projectName}
+        subtitle={view ? `${ZONE_LABELS[view.zone]} · ${basis}` : basis}
+        actions={
+          <Link to={view ? `/report?zone=${view.zone}` : '/report'} className="btn small">
+            <Icon name="report" />
+            הפקת דוח לבנק
+          </Link>
+        }
+      />
       <InstallBanner />
       <ZoneFilter value={zone} onChange={setZone} />
       {view ? <ZoneDashboard v={view} onAll={() => setZone('all')} /> : <ProjectDashboard s={s} onZone={setZone} />}

@@ -58,6 +58,10 @@ export function AccountMenu({ onClose }: { onClose: () => void }) {
             <Icon name="settings" />
             הגדרות
           </Link>
+          <Link to="/report" onClick={onClose}>
+            <Icon name="report" />
+            הפקת דוח לבנק
+          </Link>
           {data.user.isAdmin && (
             <Link to="/activity" onClick={onClose}>
               <Icon name="history" />

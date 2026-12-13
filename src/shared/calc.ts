@@ -390,7 +390,7 @@ function overdueAlert(payments: Payment[], today: string): Alert | null {
 }
 
 /** Progress of work areas, weighted by their forecast (simple average when nothing is forecast). */
-function weightedProgress(areas: AreaCalc[]): number {
+export function weightedProgress(areas: AreaCalc[]): number {
   if (!areas.length) return 0;
   const total = sum(areas.map((a) => a.forecast));
   return total > 0
