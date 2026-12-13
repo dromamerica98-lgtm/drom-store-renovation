@@ -110,6 +110,12 @@ const ICONS = {
     </>
   ),
   menu: <path d="M4 7h16M4 12h16M4 17h16" />,
+  report: (
+    <>
+      <path d="M6 2h9l5 5v15H6z" />
+      <path d="M14 2v6h6M9.5 18v-3M13 18v-5M16.5 18v-7" />
+    </>
+  ),
   history: (
     <>
       <path d="M3 12a9 9 0 1 0 2.6-6.4L3 8" />

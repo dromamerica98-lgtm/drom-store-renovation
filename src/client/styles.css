@@ -1866,3 +1866,66 @@ input[type='file'] {
   width: 8px;
   height: 8px;
 }
+
+/* ---------- Bank report ---------- */
+
+.field-label {
+  font-size: 14px;
+  font-weight: 600;
+  color: var(--ink-2);
+}
+
+.segmented.wrap {
+  flex-wrap: wrap;
+  overflow: visible;
+}
+
+.report-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+  margin: 4px 0 12px;
+}
+
+.report-subhead {
+  margin: 16px 0 0;
+  font-size: 15px;
+  font-weight: 650;
+}
+
+.report-figures dd {
+  margin: 0;
+  justify-self: start;
+  padding: 0 6px;
+  border-radius: 4px;
+}
+
+/* Same three kinds as in the Excel file: actual (no tint), commitment (blue), forecast (amber). */
+.kind-commitment {
+  background: rgba(42, 120, 214, 0.14);
+}
+
+.kind-forecast {
+  background: rgba(250, 178, 25, 0.2);
+}
+
+.kind-legend {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px 14px;
+  margin: 8px 0 0;
+  padding: 0;
+  list-style: none;
+  font-size: 13px;
+  color: var(--ink-2);
+}
+
+.kind-legend i {
+  display: inline-block;
+  width: 12px;
+  height: 12px;
+  margin-inline-end: 6px;
+  border: 1px solid var(--border);
+  border-radius: 3px;
+  vertical-align: -2px;
+}
