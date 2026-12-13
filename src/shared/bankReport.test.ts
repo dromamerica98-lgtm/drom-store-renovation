@@ -10,7 +10,7 @@ import {
 } from './bankReport';
 import { computeProject, zoneBreakdown } from './calc';
 import type { ChangeOrder, Dataset, Expense, Payment, Quote, Settings, WorkArea } from './types';
-import { crc32, escapeXml, excelDate, readStoredZip } from './xlsx';
+import { buildXlsx, crc32, escapeXml, excelDate, readStoredZip } from './xlsx';
 
 const TODAY = '2026-12-13';
 const audit = { createdAt: '2026-10-01T09:00:00.000Z', createdBy: '', updatedAt: '', updatedBy: '' };
@@ -177,7 +177,7 @@ function unescape(s: string): string {
 function workbook(bytes: Uint8Array) {
   const files = readStoredZip(bytes);
   const sheet = (n: number) => cells(files.get(`xl/worksheets/sheet${n}.xml`) ?? '');
-  return { files, summary: sheet(1), areas: sheet(2), expenses: sheet(3) };
+  return { files, summary: sheet(1), areas: sheet(2), quotes: sheet(3), expenses: sheet(4) };
 }
 
 /** The address of the first cell whose text is `text`. */
@@ -267,6 +267,68 @@ describe('bank report: figures', () => {
     expect(r.project.forecast).toBe(s.forecast);
   });
 
+  it('lists every work area with all its quotes and what counts in the forecast', () => {
+    const data = dataset();
+    data.quotes.push(
+      // A competing quote in an area that already has a selected one.
+      quote('q2', 'a1', 95_000, { supplierId: 's2' }),
+      // Flooring is forecast by its estimate: its quotes are listed but not counted.
+      quote('q4', 'a2', 55_000, { validUntil: '2026-11-30' }),
+      quote('q5', 'a2', 52_000, { validUntil: '2027-01-31' }),
+      // In "בינוי" the cheapest open quote is the forecast; a cheaper rejected one is not.
+      quote('q6', 'a3', 20_000, { status: 'rejected' }),
+      quote('q7', 'a3', 40_000, { supplierId: 's2' }),
+    );
+    const { s, r } = report(data);
+    expect(r.quotes.map((g) => g.area)).toEqual(['חשמל', 'ריצוף', 'בינוי', 'חיפוי']);
+    const rows = (area: string) => r.quotes.find((g) => g.area === area)!.lines.map((l) => [l.supplier, l.amount, l.statusLabel, l.counted]);
+
+    // The selected quote first; the other quote is not selected and not counted.
+    expect(rows('חשמל').slice(0, 2)).toEqual([
+      ['חשמל בע"מ', ils(100_000), 'נבחרה', 'commitment'],
+      ['בינוי ושות׳', ils(95_000), 'לא נבחרה', null],
+    ]);
+    // Cheapest first; an open quote past its date says so.
+    expect(rows('ריצוף')).toEqual([
+      ['חשמל בע"מ', ils(52_000), 'פתוחה', null],
+      ['חשמל בע"מ', ils(55_000), 'פתוחה, פג תוקף', null],
+    ]);
+    // 30,000 incl. VAT is the cheapest open quote (25,424 before VAT) and is the forecast.
+    const lowest = s.areas.find((a) => a.area.id === 'a3')!.lowestQuote!;
+    expect(rows('בינוי')).toEqual([
+      ['בינוי ושות׳', lowest, 'פתוחה', 'forecast'],
+      ['בינוי ושות׳', ils(40_000), 'פתוחה', null],
+      ['חשמל בע"מ', ils(20_000), 'נדחתה', null],
+    ]);
+    // An area without quotes is still listed, with its figures.
+    expect(r.quotes.find((g) => g.area === 'חיפוי')).toMatchObject({ lines: [], forecast: 0, forecastSource: 'חסרה הערכה' });
+    expect(r.quotes.find((g) => g.area === 'בינוי')).toMatchObject({ paid: ils(10_000), remaining: lowest - ils(10_000), forecastSource: 'ההצעה הזולה' });
+
+    // What is counted adds up to the forecast of the areas forecast by quotes.
+    const counted = r.quotes.flatMap((g) => g.lines).filter((l) => l.counted);
+    const byQuotes = s.areas.filter((a) => a.forecastSource === 'selected' || a.forecastSource === 'lowest_quote');
+    expect(counted.reduce((n, l) => n + l.amount, 0)).toBe(byQuotes.reduce((n, a) => n + a.forecast, 0));
+  });
+
+  it('names each area once in the quotes sheet, even when the name exists in two zones', () => {
+    const data = dataset();
+    data.workAreas.push(area('a5', { name: 'חשמל', zone: 'exterior', sortOrder: 5 }));
+    const { r } = report(data);
+    // The details sheet tells the two apart by adding the zone; the quotes sheet shows the zone next to the name.
+    expect(r.areas.filter((a) => a.name.startsWith('חשמל')).map((a) => a.name)).toEqual(['חשמל · חנות', 'חשמל · סגירת חוץ']);
+    expect(r.quotes.filter((g) => g.area === 'חשמל').map((g) => g.partLabel)).toEqual(['חנות', 'סגירת חוץ']);
+    const texts = [...workbook(bankReportXlsx(r)).quotes.values()].map((c) => String(c.v));
+    expect(texts.filter((t) => t.startsWith('חשמל · '))).toEqual([
+      expect.stringMatching(/^חשמל · חנות · בביצוע {4}\| {4}תחזית/),
+      expect.stringMatching(/^חשמל · סגירת חוץ · טרם התחיל {4}\| {4}תחזית/),
+    ]);
+  });
+
+  it('lists the quotes of the selected zones only', () => {
+    expect(report(undefined, { parts: ['office_warehouse'] }).r.quotes.map((g) => g.area)).toEqual(['בינוי']);
+    expect(report(undefined, { parts: ['general'] }).r.quotes).toEqual([]);
+  });
+
   it('applies the period to the payments only', () => {
     const { s, r } = report(undefined, { from: '2026-11-01', to: '2026-11-30' });
     expect(r.periodLabel).toBe('01/11/2026 – 30/11/2026');
@@ -289,10 +351,24 @@ describe('bank report: figures', () => {
       ['היתר', 'commitment'],
       ['ביטוח', 'forecast'],
     ]);
-    expect(r.contracts).toEqual([
-      expect.objectContaining({ area: 'חשמל', supplier: 'חשמל בע"מ', amount: ils(100_000), description: 'לוח חשמל' }),
+    const electricity = r.quotes.find((g) => g.area === 'חשמל')!;
+    expect(electricity.lines.map((l) => [l.type, l.supplier, l.amount, l.statusLabel, l.counted])).toEqual([
+      ['quote', 'חשמל בע"מ', ils(100_000), 'נבחרה', 'commitment'],
+      ['change', 'חשמל בע"מ', ils(10_000), 'אושרה', 'commitment'],
+      ['change', 'חשמל בע"מ', ils(5_000), 'ממתינה לאישור', null],
     ]);
-    expect(r.changes).toEqual([expect.objectContaining({ description: 'תוספת c1', amount: ils(10_000) })]);
+  });
+
+  it('shows what is left to pay for every line', () => {
+    const { s, r } = report();
+    for (const l of [...r.lines, r.total, ...r.areas]) expect(l.remaining).toBe(l.committedUnpaid + l.uncommitted);
+    expect(r.total.remaining).toBe(s.remaining);
+    const b = zoneBreakdown(s);
+    for (const z of b.zones) expect(r.lines.find((l) => l.part === z.zone)!.remaining).toBe(z.remaining);
+    // Store: 70,000 left of the electricity contract and the 50,000 flooring estimate.
+    expect(r.lines.find((l) => l.part === 'store')!.remaining).toBe(ils(120_000));
+    expect(r.areas.find((a) => a.name === 'חשמל')).toMatchObject({ remaining: ils(70_000), kind: 'commitment' });
+    expect(r.areas.find((a) => a.name === 'ריצוף')).toMatchObject({ remaining: ils(50_000), kind: 'forecast' });
   });
 
   it('shows every amount on the project VAT basis', () => {
@@ -330,10 +406,19 @@ describe('bank report: Excel file', () => {
     const { files } = workbook(bankReportXlsx(r));
     expect(files.get('xl/workbook.xml')).toContain('<sheet name="סיכום"');
     expect(files.get('xl/workbook.xml')).toContain('<sheet name="פירוט לפי תחום"');
+    expect(files.get('xl/workbook.xml')).toContain('<sheet name="הצעות מחיר"');
     expect(files.get('xl/workbook.xml')).toContain('<sheet name="פירוט הוצאות"');
-    for (const n of [1, 2, 3]) expect(files.get(`xl/worksheets/sheet${n}.xml`)).toContain('rightToLeft="1"');
+    for (const n of [1, 2, 3, 4]) expect(files.get(`xl/worksheets/sheet${n}.xml`)).toContain('rightToLeft="1"');
     expect(files.get('xl/styles.xml')).toContain('formatCode="#,##0 &quot;₪&quot;');
     expect(files.get('xl/styles.xml')).toContain('formatCode="dd/mm/yyyy"');
+  });
+
+  it('leaves out the quotes sheet when only the general expenses are included', () => {
+    const { r } = report(undefined, { parts: ['general'] });
+    const { files } = workbook(bankReportXlsx(r));
+    expect(files.get('xl/workbook.xml')).not.toContain('הצעות מחיר');
+    expect(files.get('xl/workbook.xml')).toContain('<sheet name="פירוט הוצאות"');
+    expect(files.has('xl/worksheets/sheet4.xml')).toBe(false);
   });
 
   it('states the VAT basis and explains actual vs. forecast', () => {
@@ -370,10 +455,11 @@ describe('bank report: Excel file', () => {
         expect(at(summary, 'D', row)!.v).toBe(shekels(l.paid));
         expect(at(summary, 'E', row)!.v).toBe(shekels(l.committedUnpaid));
         expect(at(summary, 'F', row)!.v).toBe(shekels(l.uncommitted));
-        expect(at(summary, 'G', row)!.v).toBe(shekels(l.forecast));
-        expect(at(summary, 'I', row)!.v).toBe(shekels(l.paidInPeriod));
+        expect(at(summary, 'G', row)).toEqual({ v: shekels(l.remaining), f: `E${row}+F${row}` });
+        expect(at(summary, 'H', row)!.v).toBe(shekels(l.forecast));
+        expect(at(summary, 'J', row)!.v).toBe(shekels(l.paidInPeriod));
       });
-      const cols = { D: 'paid', E: 'committedUnpaid', F: 'uncommitted', G: 'forecast', I: 'paidInPeriod' } as const;
+      const cols = { D: 'paid', E: 'committedUnpaid', F: 'uncommitted', G: 'remaining', H: 'forecast', J: 'paidInPeriod' } as const;
       for (const [col, key] of Object.entries(cols)) {
         const cell = at(summary, col, totalRow)!;
         expect(cell.f).toBe(`SUM(${col}${firstRow}:${col}${totalRow - 1})`);
@@ -387,21 +473,33 @@ describe('bank report: Excel file', () => {
 
   it('adds up the detail sheets to the same totals', () => {
     const { r } = report();
-    const { areas, expenses } = workbook(bankReportXlsx(r));
+    const { areas, quotes, expenses } = workbook(bankReportXlsx(r));
     const grand = rowOf(find(areas, 'כל הפרויקט'));
     expect(at(areas, 'F', grand)!.v).toBeCloseTo(shekels(r.total.paid), 6);
     expect(at(areas, 'G', grand)!.v).toBeCloseTo(shekels(r.total.committedUnpaid), 6);
     expect(at(areas, 'H', grand)!.v).toBeCloseTo(shekels(r.total.uncommitted), 6);
-    expect(at(areas, 'I', grand)!.v).toBeCloseTo(shekels(r.total.forecast), 6);
-    expect(at(areas, 'I', grand)!.f).toMatch(/^I\d+\+I\d+\+I\d+\+I\d+$/);
+    expect(at(areas, 'I', grand)!.v).toBeCloseTo(shekels(r.total.remaining), 6);
+    expect(at(areas, 'J', grand)!.v).toBeCloseTo(shekels(r.total.forecast), 6);
+    expect(at(areas, 'J', grand)!.f).toMatch(/^J\d+\+J\d+\+J\d+\+J\d+$/);
+    // Each work area: left to pay = committed but unpaid + not yet committed.
+    const flooring = rowOf(find(areas, 'ריצוף'));
+    expect(at(areas, 'I', flooring)).toEqual({ v: 50_000, f: `G${flooring}+H${flooring}` });
+
+    // Quotes sheet: contracts, approved changes and the quotes the forecast is based on.
+    const quoteTotal = (label: string) => at(quotes, 'F', rowOf(find(quotes, label)))!;
+    expect(quoteTotal('סה"כ הצעות שנבחרו (חוזים)').v).toBe(100_000);
+    expect(quoteTotal('סה"כ הצעות שנבחרו (חוזים)').f).toMatch(/^SUMIFS\(F\d+:F\d+,A\d+:A\d+,"הצעת מחיר",G\d+:G\d+,"נבחרה"\)$/);
+    expect(quoteTotal('סה"כ תוספות לחוזה שאושרו').v).toBe(10_000);
+    const lowest = shekels(computeProject(dataset(), TODAY).areas.find((a) => a.area.id === 'a3')!.lowestQuote!);
+    expect(quoteTotal('סה"כ הצעות שעליהן מבוססת התחזית (תחומים שטרם נבחר בהם ספק)').v).toBe(lowest);
+    expect(find(quotes, 'לוח חשמל')).toMatch(/^E\d+$/);
+    expect([...quotes.values()].map((c) => c.v)).toContain('לא התקבלו הצעות מחיר לתחום הזה.');
 
     const paidRow = rowOf(find(expenses, 'סה"כ שולם'));
     expect(at(expenses, 'F', paidRow)!.v).toBe(shekels(r.total.paid));
     expect(at(expenses, 'F', paidRow)!.f).toMatch(/^SUMIF\(G\d+:G\d+,"שולם",F\d+:F\d+\)$/);
     const plannedRow = rowOf(find(expenses, 'סה"כ תשלומים מתוכננים'));
     expect(at(expenses, 'F', plannedRow)!.v).toBe(20_000);
-    expect(at(expenses, 'F', rowOf(find(expenses, 'סה"כ הצעות שנבחרו')))!.v).toBe(100_000);
-    expect(at(expenses, 'F', rowOf(find(expenses, 'סה"כ תוספות שאושרו')))!.v).toBe(10_000);
     // Dates are real dates (Excel serial numbers), shown as dd/mm/yyyy.
     expect(at(expenses, 'A', paidRow - 4)!.v).toBe(excelDate('2026-09-15'));
   });
@@ -422,6 +520,20 @@ describe('xlsx writer', () => {
   it('stores dates as Excel serial numbers', () => {
     expect(excelDate('1900-03-01')).toBe(61);
     expect(excelDate('2026-12-13')).toBe(46369);
+  });
+
+  it('makes text read right to left in a right-to-left sheet, and leaves numbers alone', () => {
+    const rows = [[{ v: 'נותר לתשלום 56,576 ₪' }, { v: 56_576, s: { numFmt: '#,##0' } }]];
+    const styleOf = (rightToLeft: boolean) => {
+      const files = readStoredZip(buildXlsx([{ name: 'א', rows, rightToLeft }]));
+      const sheet = files.get('xl/worksheets/sheet1.xml')!;
+      const xfs = [...files.get('xl/styles.xml')!.matchAll(/<xf [^>]*?(?:\/>|>.*?<\/xf>)/g)].map((m) => m[0]).slice(1);
+      const xf = (ref: string) => xfs[Number(new RegExp(`<c r="${ref}" s="(\\d+)"`).exec(sheet)?.[1] ?? 0)] ?? '';
+      return { text: xf('A1'), number: xf('B1') };
+    };
+    expect(styleOf(true).text).toContain('readingOrder="2"');
+    expect(styleOf(true).number).not.toContain('readingOrder');
+    expect(styleOf(false).text).not.toContain('readingOrder');
   });
 
   it('escapes text and drops characters XML does not allow', () => {

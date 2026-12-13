@@ -12,7 +12,7 @@ import {
   type ReportPart,
 } from '../../shared/bankReport';
 import { addDays } from '../../shared/calc';
-import { isZone } from '../../shared/labels';
+import { countOf, isZone } from '../../shared/labels';
 import { formatILS, formatNumber, formatPct } from '../../shared/money';
 import { Icon, PageHeader, Section, TextArea, TextInput } from '../components/ui';
 import { todayISO, useData } from '../data';
@@ -125,7 +125,7 @@ export function BankReportPage() {
 
   return (
     <>
-      <PageHeader title="דוח התקדמות לבנק" subtitle="קובץ Excel עם סיכום, פירוט לפי תחום ופירוט הוצאות" back="/" />
+      <PageHeader title="דוח התקדמות לבנק" subtitle="קובץ Excel: סיכום, תחומים, הצעות מחיר, מה שולם ומה נותר לשלם" back="/" />
 
       <Section title="מה ייכלל בדוח">
         <div className="field">
@@ -200,6 +200,10 @@ export function BankReportPage() {
 /** The figures that go into the summary sheet, as they will appear in the file. */
 function Preview({ r }: { r: BankReport }) {
   const p = r.project;
+  const quoteLines = r.quotes.flatMap((g) => g.lines.filter((l) => l.type === 'quote'));
+  const quoteCount = quoteLines.length;
+  const selectedCount = quoteLines.filter((l) => l.status === 'selected').length;
+  const paymentCount = r.payments.length;
   return (
     <Section title="תצוגה מקדימה">
       <p className="hint">
@@ -230,6 +234,12 @@ function Preview({ r }: { r: BankReport }) {
         <dd className="num kind-commitment">{formatILS(p.committedUnpaid)}</dd>
         <dt>עבודות שטרם נסגרו (הערכה)</dt>
         <dd className="num kind-forecast">{formatILS(p.uncommitted)}</dd>
+        <dt>
+          <strong>סה"כ נותר לתשלום</strong>
+        </dt>
+        <dd className="num kind-forecast">
+          <strong>{formatILS(p.remaining)}</strong>
+        </dd>
         <dt>תחזית עלות סופית</dt>
         <dd className="num kind-forecast">{formatILS(p.forecast)}</dd>
         <dt>{p.variance >= 0 ? 'יתרה צפויה בתקציב' : 'חריגה צפויה מהתקציב'}</dt>
@@ -246,8 +256,7 @@ function Preview({ r }: { r: BankReport }) {
               <th>אזור</th>
               <th className="n">התקדמות</th>
               <th className="n">שולם ₪</th>
-              <th className="n">התחייבויות ₪</th>
-              <th className="n">טרם נסגר ₪</th>
+              <th className="n">נותר לתשלום ₪</th>
               <th className="n">תחזית ₪</th>
               {r.hasPeriod && <th className="n">שולם בתקופה ₪</th>}
             </tr>
@@ -263,8 +272,7 @@ function Preview({ r }: { r: BankReport }) {
                 </td>
                 <td className="n num">{l.progress === null ? '—' : formatPct(l.progress)}</td>
                 <td className="n num">{formatNumber(l.paid)}</td>
-                <td className="n num kind-commitment">{formatNumber(l.committedUnpaid)}</td>
-                <td className="n num kind-forecast">{formatNumber(l.uncommitted)}</td>
+                <td className="n num kind-forecast">{formatNumber(l.remaining)}</td>
                 <td className="n num kind-forecast">{formatNumber(l.forecast)}</td>
                 {r.hasPeriod && <td className="n num">{formatNumber(l.paidInPeriod)}</td>}
               </tr>
@@ -275,8 +283,7 @@ function Preview({ r }: { r: BankReport }) {
               <td>{r.total.label}</td>
               <td className="n num">{r.total.progress === null ? '—' : formatPct(r.total.progress)}</td>
               <td className="n num">{formatNumber(r.total.paid)}</td>
-              <td className="n num">{formatNumber(r.total.committedUnpaid)}</td>
-              <td className="n num">{formatNumber(r.total.uncommitted)}</td>
+              <td className="n num">{formatNumber(r.total.remaining)}</td>
               <td className="n num">{formatNumber(r.total.forecast)}</td>
               {r.hasPeriod && <td className="n num">{formatNumber(r.total.paidInPeriod)}</td>}
             </tr>
@@ -284,7 +291,12 @@ function Preview({ r }: { r: BankReport }) {
         </table>
       </div>
       <p className="hint">
-        בפירוט שבקובץ: תשלומים {r.payments.length} · הצעות שנבחרו {r.contracts.length} · תוספות שאושרו {r.changes.length}
+        נותר לתשלום: התחייבויות שטרם שולמו ועוד עבודות שטרם נסגרו. הפירוט המלא בקובץ.
+      </p>
+      <p className="hint">
+        בקובץ: {countOf(r.areas.filter((a) => a.part !== 'general').length, 'תחום', 'תחומים')} ·{' '}
+        {quoteCount === 1 ? 'הצעת מחיר אחת' : `${quoteCount} הצעות מחיר`} (נבחרו {selectedCount}) ·{' '}
+        {paymentCount === 1 ? 'תשלום אחד' : `${paymentCount} תשלומים`}
         {r.parts.includes('general') && ` · הוצאות כלליות ${r.expenses.length}`}
       </p>
     </Section>

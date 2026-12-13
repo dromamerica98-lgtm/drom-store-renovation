@@ -21,6 +21,12 @@ export interface CellStyle {
   wrap?: boolean;
   align?: 'right' | 'center' | 'left';
   valign?: 'top' | 'center';
+  /**
+   * The text reads right to left (Excel's reading order). Set on every text cell of a
+   * right-to-left sheet, so a viewer does not guess the direction from the text and move
+   * a trailing "₪" or number to the other end of a Hebrew sentence.
+   */
+  rtl?: boolean;
 }
 
 export interface Cell {
@@ -149,7 +155,7 @@ function worksheetXml(sheet: SheetSpec, selected: boolean, styles: StyleTable): 
     const cells: string[] = [];
     row.forEach((cell, c) => {
       if (!cell) return;
-      const xml = cellXml(cell, cellRef(r, c), styles);
+      const xml = cellXml(cell, cellRef(r, c), styles, Boolean(sheet.rightToLeft));
       if (xml) cells.push(xml);
     });
     if (!cells.length && ht === undefined) return;
@@ -170,8 +176,9 @@ function worksheetXml(sheet: SheetSpec, selected: boolean, styles: StyleTable): 
   return parts.join('');
 }
 
-function cellXml(cell: Cell, ref: string, styles: StyleTable): string | null {
-  const s = cell.s ? styles.id(cell.s) : 0;
+function cellXml(cell: Cell, ref: string, styles: StyleTable, rightToLeft: boolean): string | null {
+  const style = rightToLeft && typeof cell.v === 'string' && cell.v !== '' ? { ...cell.s, rtl: true } : cell.s;
+  const s = style ? styles.id(style) : 0;
   const sAttr = s ? ` s="${s}"` : '';
   const v = cell.v;
   if (cell.f) {
@@ -290,7 +297,7 @@ class StyleTable {
 
   id(style: CellStyle): number {
     const key = JSON.stringify([
-      style.bold, style.italic, style.size, style.color, style.fill, style.numFmt, style.border, style.wrap, style.align, style.valign,
+      style.bold, style.italic, style.size, style.color, style.fill, style.numFmt, style.border, style.wrap, style.align, style.valign, style.rtl,
     ]);
     const known = this.byKey.get(key);
     if (known !== undefined) return known;
@@ -319,8 +326,9 @@ class StyleTable {
       numFmtId = 164 + (i >= 0 ? i : this.numFmts.push(style.numFmt) - 1);
     }
     const align =
-      style.wrap || style.align || style.valign
-        ? `<alignment${style.align ? ` horizontal="${style.align}"` : ''}${style.valign ? ` vertical="${style.valign}"` : ''}${style.wrap ? ' wrapText="1"' : ''}/>`
+      style.wrap || style.align || style.valign || style.rtl
+        ? `<alignment${style.align ? ` horizontal="${style.align}"` : ''}${style.valign ? ` vertical="${style.valign}"` : ''}` +
+          `${style.wrap ? ' wrapText="1"' : ''}${style.rtl ? ' readingOrder="2"' : ''}/>`
         : '';
     const xf =
       `<xf numFmtId="${numFmtId}" fontId="${fontId}" fillId="${fillId}" borderId="${borderId}" xfId="0"` +

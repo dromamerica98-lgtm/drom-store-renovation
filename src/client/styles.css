@@ -1893,6 +1893,19 @@ input[type='file'] {
   font-weight: 650;
 }
 
+/* Headers may wrap, so the zone table fits a phone screen without scrolling sideways. */
+.report-table th {
+  white-space: normal;
+  vertical-align: bottom;
+}
+
+@media (max-width: 520px) {
+  .report-table th,
+  .report-table td {
+    padding-inline: 4px;
+  }
+}
+
 .report-figures dd {
   margin: 0;
   justify-self: start;

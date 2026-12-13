@@ -23,7 +23,7 @@ import {
   areaDisplayNames,
 } from './labels';
 import { formatILS as formatILSWithMarks } from './money';
-import type { Dataset, Payment, PaymentStatus, VatBasis, Zone } from './types';
+import type { ChangeOrder, Dataset, Payment, PaymentStatus, Quote, VatBasis, Zone } from './types';
 import { toBasis } from './vat';
 import { buildXlsx, cellRef, excelDate, type Cell, type CellStyle, type SheetSpec } from './xlsx';
 
@@ -75,6 +75,8 @@ export interface ReportTotals {
   committedUnpaid: number;
   /** Expected cost of what is not yet committed (estimates). */
   uncommitted: number;
+  /** Still to pay until the end of the work: committedUnpaid + uncommitted. */
+  remaining: number;
   /** Final expected cost. */
   forecast: number;
   /** Paid beyond the forecast (kept apart so it never hides a balance elsewhere). */
@@ -103,6 +105,8 @@ export interface ReportAreaLine extends ReportTotals {
   /** 0–100; null for general expenses. */
   progress: number | null;
   forecastSource: string;
+  /** commitment: a selected quote or a final expense amount; forecast: an estimate. */
+  kind: DataKind;
 }
 
 export interface ReportPaymentLine {
@@ -119,23 +123,48 @@ export interface ReportPaymentLine {
   kind: DataKind;
 }
 
-export interface ReportContractLine {
-  date: string | null;
-  partLabel: string;
-  area: string;
+/** A quote or a change order of a work area, as listed in the quotes sheet. */
+export interface ReportQuoteLine {
+  type: 'quote' | 'change';
   supplier: string;
+  date: string | null;
+  validUntil: string | null;
   description: string;
   amount: number;
-  areaStatus: string;
+  status: QuoteLineStatus;
+  statusLabel: string;
+  /** How the amount counts in the forecast: a commitment, the basis of a forecast, or not at all (null). */
+  counted: DataKind | null;
 }
 
-export interface ReportChangeLine {
-  date: string | null;
+export type QuoteLineStatus = 'selected' | 'not_selected' | 'open' | 'expired' | 'rejected' | 'approved' | 'pending';
+
+export const QUOTE_LINE_STATUS_LABELS: Record<QuoteLineStatus, string> = {
+  selected: 'נבחרה',
+  not_selected: 'לא נבחרה',
+  open: 'פתוחה',
+  expired: 'פתוחה, פג תוקף',
+  rejected: 'נדחתה',
+  approved: 'אושרה',
+  pending: 'ממתינה לאישור',
+};
+
+export const QUOTE_LINE_TYPE_LABELS: Record<ReportQuoteLine['type'], string> = {
+  quote: 'הצעת מחיר',
+  change: 'תוספת לחוזה',
+};
+
+/** A work area with all the quotes it received and its change orders. */
+export interface ReportQuoteGroup {
+  part: Zone;
   partLabel: string;
   area: string;
-  supplier: string;
-  description: string;
-  amount: number;
+  status: string;
+  forecast: number;
+  forecastSource: string;
+  paid: number;
+  remaining: number;
+  lines: ReportQuoteLine[];
 }
 
 export interface ReportExpenseLine {
@@ -183,8 +212,8 @@ export interface BankReport {
   total: Omit<ReportPartLine, 'part'>;
   areas: ReportAreaLine[];
   payments: ReportPaymentLine[];
-  contracts: ReportContractLine[];
-  changes: ReportChangeLine[];
+  /** Every work area in the selected zones, with its quotes and change orders. */
+  quotes: ReportQuoteGroup[];
   expenses: ReportExpenseLine[];
   /** Change orders in the selected zones that wait for approval (not in the forecast). */
   pendingChanges: number;
@@ -246,6 +275,7 @@ export function buildBankReport(data: Dataset, s: ProjectSummary, options: BankR
     paid: sum(items.map((i) => i.paid)),
     committedUnpaid: sum(items.map((i) => i.remainingCommitted)),
     uncommitted: sum(items.map((i) => i.remainingUncommitted)),
+    remaining: sum(items.map((i) => i.remaining)),
     forecast: sum(items.map((i) => i.forecast)),
     overpaid: sum(items.map((i) => i.overpaid)),
     paidInPeriod: periodPaid(new Set(items.map((i) => ('area' in i ? i.area.id : i.expense.id)))),
@@ -298,6 +328,7 @@ export function buildBankReport(data: Dataset, s: ProjectSummary, options: BankR
           status: AREA_STATUS_LABELS[a.area.status],
           progress: a.area.progress,
           forecastSource: AREA_FORECAST_SOURCE_LABELS[a.forecastSource],
+          kind: (a.selectedQuote ? 'commitment' : 'forecast') as DataKind,
           ...totalsOf([a]),
         })),
     ),
@@ -310,6 +341,7 @@ export function buildBankReport(data: Dataset, s: ProjectSummary, options: BankR
           status: '',
           progress: null,
           forecastSource: EXPENSE_FORECAST_SOURCE_LABELS[e.forecastSource],
+          kind: (e.forecastSource === 'actual' ? 'commitment' : 'forecast') as DataKind,
           ...totalsOf([e]),
         }))
       : []),
@@ -339,33 +371,67 @@ export function buildBankReport(data: Dataset, s: ProjectSummary, options: BankR
       };
     });
 
-  const contracts: ReportContractLine[] = scopeAreas
-    .filter((a) => a.selectedQuote)
-    .map((a) => ({
-      date: a.selectedQuote!.receivedDate,
-      partLabel: ZONE_LABELS[a.area.zone],
-      area: names.get(a.area.id) ?? a.area.name,
-      supplier: supplierOf(a),
-      description: a.selectedQuote!.description ?? '',
-      amount: norm(a.selectedQuote!),
-      areaStatus: AREA_STATUS_LABELS[a.area.status],
-    }));
-
-  const scopeAreaIds = new Set(scopeAreas.map((a) => a.area.id));
-  const changes: ReportChangeLine[] = data.changeOrders
-    .filter((c) => c.status === 'approved' && scopeAreaIds.has(c.workAreaId))
-    .sort((a, b) => (a.date ?? '').localeCompare(b.date ?? ''))
-    .map((c) => {
-      const a = areaById.get(c.workAreaId)!;
+  const quotesByArea = new Map<string, Quote[]>();
+  for (const q of data.quotes) quotesByArea.set(q.workAreaId, [...(quotesByArea.get(q.workAreaId) ?? []), q]);
+  const changesByArea = new Map<string, ChangeOrder[]>();
+  for (const c of data.changeOrders) changesByArea.set(c.workAreaId, [...(changesByArea.get(c.workAreaId) ?? []), c]);
+  const quotes: ReportQuoteGroup[] = scopeAreas.map((a) => {
+    const areaQuotes = quotesByArea.get(a.area.id) ?? [];
+    // When the forecast is the cheapest open quote, that quote is the one counted.
+    const basis =
+      a.forecastSource === 'lowest_quote'
+        ? areaQuotes.filter((q) => q.status === 'open').find((q) => norm(q) === a.lowestQuote)
+        : undefined;
+    const quoteLine = (q: Quote): ReportQuoteLine => {
+      let status: QuoteLineStatus;
+      if (a.selectedQuote) status = q.id === a.selectedQuote.id ? 'selected' : 'not_selected';
+      else if (q.status === 'rejected') status = 'rejected';
+      else status = q.validUntil && q.validUntil < options.generatedOn ? 'expired' : 'open';
       return {
-        date: c.date,
-        partLabel: ZONE_LABELS[a.area.zone],
-        area: names.get(a.area.id) ?? a.area.name,
-        supplier: supplierOf(a),
-        description: c.description,
-        amount: norm(c),
+        type: 'quote',
+        supplier: suppliers.get(q.supplierId) ?? '',
+        date: q.receivedDate,
+        validUntil: q.validUntil,
+        description: q.description ?? '',
+        amount: norm(q),
+        status,
+        statusLabel: QUOTE_LINE_STATUS_LABELS[status],
+        counted: status === 'selected' ? 'commitment' : q === basis ? 'forecast' : null,
       };
-    });
+    };
+    // The selected quote first, then the others from the cheapest; rejected ones last.
+    const rank = (l: ReportQuoteLine) => (l.status === 'selected' ? 0 : l.status === 'rejected' ? 2 : 1);
+    const quoteLines = areaQuotes.map(quoteLine).sort((x, y) => rank(x) - rank(y) || x.amount - y.amount);
+    const changeLines: ReportQuoteLine[] = (changesByArea.get(a.area.id) ?? [])
+      .sort((x, y) => (x.date ?? '').localeCompare(y.date ?? ''))
+      .map((c) => {
+        // Approved changes are part of the contract only once a quote is selected.
+        const counted = c.status === 'approved' && a.selectedQuote ? 'commitment' : null;
+        return {
+          type: 'change',
+          supplier: supplierOf(a),
+          date: c.date,
+          validUntil: null,
+          description: c.description,
+          amount: norm(c),
+          status: c.status,
+          statusLabel: QUOTE_LINE_STATUS_LABELS[c.status],
+          counted,
+        };
+      });
+    return {
+      part: a.area.zone,
+      partLabel: ZONE_LABELS[a.area.zone],
+      // The zone is shown next to the name, so the display name (which may add the zone) is not used.
+      area: a.area.name,
+      status: AREA_STATUS_LABELS[a.area.status],
+      forecast: a.forecast,
+      forecastSource: AREA_FORECAST_SOURCE_LABELS[a.forecastSource],
+      paid: a.paid,
+      remaining: a.remaining,
+      lines: [...quoteLines, ...changeLines],
+    };
+  });
 
   const expenses: ReportExpenseLine[] = withGeneral
     ? s.expenses.map((e) => ({
@@ -411,8 +477,7 @@ export function buildBankReport(data: Dataset, s: ProjectSummary, options: BankR
     total,
     areas,
     payments,
-    contracts,
-    changes,
+    quotes,
     expenses,
     pendingChanges: sum(scopeAreas.map((a) => a.pendingChanges)),
     notes: options.notes.trim(),
@@ -551,7 +616,7 @@ function legend(b: SheetBuilder) {
 }
 
 function summarySheet(r: BankReport): SheetSpec {
-  const width = r.hasPeriod ? 9 : 8;
+  const width = r.hasPeriod ? 10 : 9;
   const b = new SheetBuilder(width);
   header(b, r, 'סיכום');
   b.blank();
@@ -628,6 +693,7 @@ function summarySheet(r: BankReport): SheetSpec {
     'שולם',
     'התחייבויות שטרם שולמו',
     'טרם נסגר (הערכה)',
+    'נותר לתשלום',
     'תחזית עלות סופית',
     'חלק מתחזית הפרויקט',
     ...(r.hasPeriod ? ['שולם בתקופה'] : []),
@@ -635,6 +701,7 @@ function summarySheet(r: BankReport): SheetSpec {
   b.add(head.map((h) => t(h, S.header)), 34);
   const first = b.next;
   for (const l of r.lines) {
+    const row = b.next;
     b.add([
       t(l.label, { ...S.text, bold: true }),
       { v: l.count, s: S.center },
@@ -642,6 +709,7 @@ function summarySheet(r: BankReport): SheetSpec {
       money(l.paid, 'actual'),
       money(l.committedUnpaid, 'commitment'),
       money(l.uncommitted, 'forecast'),
+      money(l.remaining, 'forecast', false, `${cellRef(row, 4)}+${cellRef(row, 5)}`),
       money(l.forecast, 'forecast'),
       pct(l.shareOfProject),
       ...(r.hasPeriod ? [money(l.paidInPeriod, 'actual')] : []),
@@ -656,9 +724,10 @@ function summarySheet(r: BankReport): SheetSpec {
     money(T.paid, 'actual', true, sumRange(3, first, last)),
     money(T.committedUnpaid, 'commitment', true, sumRange(4, first, last)),
     money(T.uncommitted, 'forecast', true, sumRange(5, first, last)),
-    money(T.forecast, 'forecast', true, sumRange(6, first, last)),
-    { v: T.shareOfProject / 100, f: sumRange(7, first, last), s: S.totalPct },
-    ...(r.hasPeriod ? [money(T.paidInPeriod, 'actual', true, sumRange(8, first, last))] : []),
+    money(T.remaining, 'forecast', true, sumRange(6, first, last)),
+    money(T.forecast, 'forecast', true, sumRange(7, first, last)),
+    { v: T.shareOfProject / 100, f: sumRange(8, first, last), s: S.totalPct },
+    ...(r.hasPeriod ? [money(T.paidInPeriod, 'actual', true, sumRange(9, first, last))] : []),
   ]);
 
   const notes = [
@@ -683,22 +752,32 @@ function summarySheet(r: BankReport): SheetSpec {
     rows: b.rows,
     merges: b.merges,
     rowHeights: b.heights,
-    cols: [24, 11, 11, 15, 16, 16, 16, 12, ...(r.hasPeriod ? [15] : [])],
+    cols: [24, 11, 11, 15, 16, 16, 15, 16, 12, ...(r.hasPeriod ? [15] : [])],
     rightToLeft: true,
     landscape: true,
   };
 }
 
 function areasSheet(r: BankReport): SheetSpec {
-  const b = new SheetBuilder(10);
+  const b = new SheetBuilder(11);
   header(b, r, 'פירוט לפי תחום');
   b.blank();
   legend(b);
   b.blank();
   const headRow = b.add(
-    ['אזור', 'תחום / פריט', 'ספק נבחר / למי', 'סטטוס', 'התקדמות', 'שולם', 'התחייבות שטרם שולמה', 'טרם נסגר (הערכה)', 'תחזית עלות סופית', 'מקור התחזית'].map(
-      (h) => t(h, S.header),
-    ),
+    [
+      'אזור',
+      'תחום / פריט',
+      'ספק נבחר / למי',
+      'סטטוס',
+      'התקדמות',
+      'שולם',
+      'התחייבות שטרם שולמה',
+      'טרם נסגר (הערכה)',
+      'נותר לתשלום',
+      'תחזית עלות סופית',
+      'מקור התחזית',
+    ].map((h) => t(h, S.header)),
     34,
   );
   const subtotalRows: number[] = [];
@@ -706,6 +785,7 @@ function areasSheet(r: BankReport): SheetSpec {
     const items = r.areas.filter((a) => a.part === line.part);
     const first = b.next;
     for (const a of items) {
+      const row = b.next;
       b.add([
         t(a.partLabel),
         t(a.name, S.textWrap),
@@ -715,6 +795,7 @@ function areasSheet(r: BankReport): SheetSpec {
         money(a.paid, 'actual'),
         money(a.committedUnpaid, 'commitment'),
         money(a.uncommitted, 'forecast'),
+        money(a.remaining, a.kind, false, `${cellRef(row, 6)}+${cellRef(row, 7)}`),
         money(a.forecast, 'forecast'),
         t(a.forecastSource, S.center),
       ]);
@@ -732,7 +813,8 @@ function areasSheet(r: BankReport): SheetSpec {
         money(line.paid, 'actual', true, f(5)),
         money(line.committedUnpaid, 'commitment', true, f(6)),
         money(line.uncommitted, 'forecast', true, f(7)),
-        money(line.forecast, 'forecast', true, f(8)),
+        money(line.remaining, 'forecast', true, f(8)),
+        money(line.forecast, 'forecast', true, f(9)),
         t('', S.totalLabel),
       ]),
     );
@@ -749,7 +831,8 @@ function areasSheet(r: BankReport): SheetSpec {
     money(T.paid, 'actual', true, plus(5)),
     money(T.committedUnpaid, 'commitment', true, plus(6)),
     money(T.uncommitted, 'forecast', true, plus(7)),
-    money(T.forecast, 'forecast', true, plus(8)),
+    money(T.remaining, 'forecast', true, plus(8)),
+    money(T.forecast, 'forecast', true, plus(9)),
     t('', S.totalLabel),
   ]);
   return {
@@ -757,7 +840,90 @@ function areasSheet(r: BankReport): SheetSpec {
     rows: b.rows,
     merges: b.merges,
     rowHeights: b.heights,
-    cols: [13, 26, 22, 12, 10, 15, 16, 16, 16, 14],
+    cols: [13, 26, 22, 12, 10, 15, 16, 16, 15, 16, 14],
+    rightToLeft: true,
+    landscape: true,
+    freezeRows: headRow + 1,
+    printTitleRows: `${headRow + 1}:${headRow + 1}`,
+  };
+}
+
+function quotesSheet(r: BankReport): SheetSpec {
+  const b = new SheetBuilder(8);
+  header(b, r, 'הצעות מחיר');
+  b.blank();
+  legend(b);
+  b.blank();
+  b.wide(
+    t(
+      'לכל תחום מוצגות ההצעות שהתקבלו והתוספות לחוזה. ההצעות של אותו תחום הן חלופות ואינן מצטברות. בעמודה "סוג נתון" מסומן מה נכלל בתחזית: ההצעה שנבחרה ותוספות שאושרו (התחייבות), או בתחום שטרם נבחר בו ספק, ההצעה הזולה כשהיא בסיס התחזית.',
+      S.note,
+    ),
+    36,
+  );
+  const headRow = b.add(
+    ['סוג', 'ספק', 'תאריך', 'בתוקף עד', 'תיאור', 'סכום', 'סטטוס', 'סוג נתון'].map((h) => t(h, S.header)),
+    30,
+  );
+  const first = b.next;
+  const areaStyle: CellStyle = { bold: true, fill: LIGHT, border: 'thin', valign: 'center' };
+  for (const g of r.quotes) {
+    const figures = [
+      `תחזית ${formatILS(g.forecast)} (${g.forecastSource})`,
+      `שולם ${formatILS(g.paid)}`,
+      `נותר לתשלום ${formatILS(g.remaining)}`,
+    ].join(' · ');
+    b.wide(t(`${g.area} · ${g.partLabel} · ${g.status}    |    ${figures}`, areaStyle), 22);
+    if (!g.lines.length) b.wide(t('לא התקבלו הצעות מחיר לתחום הזה.', { ...S.text, italic: true, color: MUTED }));
+    for (const l of g.lines) {
+      b.add([
+        t(QUOTE_LINE_TYPE_LABELS[l.type], S.center),
+        t(l.supplier, S.textWrap),
+        d(l.date),
+        d(l.validUntil),
+        t(l.description, S.textWrap),
+        l.counted ? money(l.amount, l.counted) : { v: l.amount / 100, s: { border: 'thin', numFmt: MONEY, valign: 'top', color: MUTED } },
+        t(l.statusLabel, S.center),
+        l.counted ? kindCell(l.counted) : t('לא נכלל', { ...S.center, color: MUTED }),
+      ]);
+    }
+  }
+  const last = b.next - 1;
+  const lines = r.quotes.flatMap((g) => g.lines);
+  const has = lines.length > 0;
+  const range = (col: number) => `${cellRef(first, col)}:${cellRef(last, col)}`;
+  const sumIfs = (...criteria: [number, string][]) =>
+    has ? `SUMIFS(${range(5)},${criteria.map(([col, v]) => `${range(col)},"${v}"`).join(',')})` : undefined;
+  const total = (label: string, value: number, kind: DataKind, f?: string) => {
+    const row = b.add([t(label, S.totalLabel), null, null, null, null, money(value, kind, true, f), t('', S.totalLabel), t('', S.totalLabel)]);
+    b.merge(row, 0, 4);
+  };
+  const amountOf = (pick: (l: ReportQuoteLine) => boolean) => sum(lines.filter(pick).map((l) => l.amount));
+  b.blank();
+  total(
+    'סה"כ הצעות שנבחרו (חוזים)',
+    amountOf((l) => l.type === 'quote' && l.status === 'selected'),
+    'commitment',
+    sumIfs([0, QUOTE_LINE_TYPE_LABELS.quote], [6, QUOTE_LINE_STATUS_LABELS.selected]),
+  );
+  total(
+    'סה"כ תוספות לחוזה שאושרו',
+    amountOf((l) => l.type === 'change' && l.counted === 'commitment'),
+    'commitment',
+    sumIfs([0, QUOTE_LINE_TYPE_LABELS.change], [7, DATA_KIND_LABELS.commitment]),
+  );
+  total(
+    'סה"כ הצעות שעליהן מבוססת התחזית (תחומים שטרם נבחר בהם ספק)',
+    amountOf((l) => l.counted === 'forecast'),
+    'forecast',
+    sumIfs([7, DATA_KIND_LABELS.forecast]),
+  );
+  return {
+    name: 'הצעות מחיר',
+    rows: b.rows,
+    merges: b.merges,
+    rowHeights: b.heights,
+    cols: [13, 22, 12, 12, 38, 15, 15, 12],
     rightToLeft: true,
     landscape: true,
     freezeRows: headRow + 1,
@@ -803,29 +969,6 @@ function expensesSheet(r: BankReport): SheetSpec {
   totalRow('סה"כ שולם', paid, 'actual', sumIf(PAYMENT_STATUS_LABELS.paid));
   totalRow('סה"כ תשלומים מתוכננים', planned, 'forecast', sumIf(PAYMENT_STATUS_LABELS.planned));
 
-  const zonesSelected = r.parts.some((p) => p !== 'general');
-  if (zonesSelected) {
-    // Selected quotes
-    b.section('הצעות מחיר שנבחרו (חוזים)');
-    heads(['תאריך ההצעה', 'אזור', 'תחום', 'ספק', 'תיאור ההצעה', 'סכום', 'סטטוס התחום', 'סוג נתון', '']);
-    if (!r.contracts.length) empty('עדיין לא נבחרו הצעות באזורים שנבחרו.');
-    const cFirst = b.next;
-    for (const c of r.contracts) {
-      b.add([d(c.date), t(c.partLabel), t(c.area, S.textWrap), t(c.supplier, S.textWrap), t(c.description, S.textWrap), money(c.amount, 'commitment'), t(c.areaStatus, S.center), kindCell('commitment'), t('')]);
-    }
-    totalRow('סה"כ הצעות שנבחרו', sum(r.contracts.map((c) => c.amount)), 'commitment', r.contracts.length ? sumRange(5, cFirst, b.next - 1) : undefined);
-
-    // Approved change orders
-    b.section('תוספות לחוזה שאושרו');
-    heads(['תאריך', 'אזור', 'תחום', 'ספק', 'תיאור התוספת', 'סכום', 'סטטוס', 'סוג נתון', '']);
-    if (!r.changes.length) empty('אין תוספות שאושרו באזורים שנבחרו.');
-    const chFirst = b.next;
-    for (const c of r.changes) {
-      b.add([d(c.date), t(c.partLabel), t(c.area, S.textWrap), t(c.supplier, S.textWrap), t(c.description, S.textWrap), money(c.amount, 'commitment'), t('אושרה', S.center), kindCell('commitment'), t('')]);
-    }
-    totalRow('סה"כ תוספות שאושרו', sum(r.changes.map((c) => c.amount)), 'commitment', r.changes.length ? sumRange(5, chFirst, b.next - 1) : undefined);
-  }
-
   if (r.parts.includes('general')) {
     b.section('הוצאות כלליות');
     heads(['', 'קטגוריה', 'תיאור', 'למי משלמים', 'הערות', 'סכום', 'מקור הסכום', 'סוג נתון', 'שולם עד היום']);
@@ -870,9 +1013,9 @@ function expensesSheet(r: BankReport): SheetSpec {
   };
 }
 
-/** The report as Excel sheets: summary, by work area, and the detailed expenses. */
+/** The report as Excel sheets: summary, by work area, quotes (when zones are included) and the detailed expenses. */
 export function bankReportSheets(r: BankReport): SheetSpec[] {
-  return [summarySheet(r), areasSheet(r), expensesSheet(r)];
+  return [summarySheet(r), areasSheet(r), ...(r.quotes.length ? [quotesSheet(r)] : []), expensesSheet(r)];
 }
 
 export function bankReportXlsx(r: BankReport): Uint8Array {
